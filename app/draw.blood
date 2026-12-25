@@ -1,0 +1,275 @@
+/// The window.
+namespace satchel
+
+/// Below this width, one lane shows at a time.
+const NARROW: f32 = 760.0
+
+priv fn ink(mut v: ui.View<Msg>, size: f32, face: u8, c: ui.Color) -> ui.StyleId { v.style(ui.Style { font: font(size, face), color: .Some(c) }) }
+
+priv fn icon(mut v: ui.View<Msg>, key: str, kind: Glyph, c: ui.Color, over: ui.Color, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(over.with_alpha(0.0)), hover_bg: .Some(over), pressed_bg: .Some(mix(over, paper(), 0.12)) })
+    v.col(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.canvas("glyph", ui.Size { w: 16.0, h: 16.0 }) { mut g, _ => glyph(mut g, 16.0, kind, c) }
+    }
+}
+
+/// A capsule with a word on it.
+priv fn press(mut v: ui.View<Msg>, key: str, label: str, fill: ui.Color, word: ui.Color, h: f32, move msg: Msg) {
+    let st = v.style(ui.Style {
+        corners: .Capsule, pad: ui.Insets.xy(h * 0.42, 0.0)
+        bg: .Some(fill), hover_bg: .Some(mix(fill, paper(), 0.12)), pressed_bg: .Some(mix(fill, ground(), 0.2))
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(h), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, ink(mut v, 13.0, SEMI, word))
+    }
+}
+
+priv fn bar(s: State, mut v: ui.View<Msg>, narrow: bool) {
+    v.row("bar", ui.Box { h: .Fixed(40.0), align: .Center, gap: 16.0 }) { mut v =>
+        if !narrow { v.text("name", "Satchel", ink(mut v, 21.0, DISPLAY, paper())) }
+        let box = v.style(ui.Style { radius: 12.0, bg: .Some(card()), pad: ui.Insets { left: 12.0, top: 0.0, right: 6.0, bottom: 0.0 } })
+        v.row("search", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0, style: box }) { mut v =>
+            v.canvas("lens", ui.Size { w: 16.0, h: 16.0 }) { mut g, _ => glyph(mut g, 16.0, .Search, dim()) }
+            let clear = ui.Color.clear()
+            let field = v.style(ui.Style { font: font(14.0, TEXT), color: .Some(if s.query.len() > 0 { paper() } else { dim() }), pad: ui.Insets { left: 0.0, top: 8.0, right: 4.0, bottom: 8.0 }, bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), border: .Some(clear), pressed_border: .Some(clear) })
+            v.field("find", "Search every device", s.query, ui.FieldSpec { h: .Fixed(36.0), style: field }) { move q => .Find(move q) }
+            if s.query.len() > 0 { icon(mut v, "clear", .Cross, dim(), raised(), .Find("")) }
+        }
+        let live = s.book.recording && !s.book.paused && !s.broken
+        let word = if s.broken || !s.book.recording { "Not saving" } else if s.book.paused { "Paused" } else { "Saving" }
+        let state = v.style(ui.Style { radius: 12.0, bg: .Some(card()), hover_bg: .Some(raised()), pressed_bg: .Some(raised()), pad: ui.Insets { left: 14.0, top: 0.0, right: 12.0, bottom: 0.0 } })
+        let paused = s.book.paused
+        v.row("saving", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, gap: 8.0, style: state }) { mut v =>
+            v.on_click(.Pause(!paused))
+            v.text("word", word, ink(mut v, 13.5, MEDIUM, if live { soft() } else { red() }))
+            v.canvas("glyph", ui.Size { w: 16.0, h: 16.0 }) { mut g, _ => glyph(mut g, 16.0, if paused { .Play } else { .Pause }, dim()) }
+        }
+    }
+}
+
+priv fn head(s: State, mut v: ui.View<Msg>, l: Lane) {
+    let hue = tint(l.device)
+    v.row("head", ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0 }) { mut v =>
+        v.canvas("device", ui.Size { w: 26.0, h: 26.0 }) { mut g, _ => device(mut g, l.device, hue) }
+        v.text("name", lane_name(l.device), ink(mut v, 16.0, SEMI, paper()))
+        if s.asking == l.device {
+            v.space()
+            press(mut v, "no", "Keep", raised(), soft(), 28.0, .Ask(""))
+            press(mut v, "yes", "Clear", red(), ground(), 28.0, .ClearLane(l.device.clone()))
+        } else {
+            v.text("total", "${l.total}", ink(mut v, 14.0, MEDIUM, dim()))
+            v.space()
+            if l.total > 0 && s.query.len() == 0 { icon(mut v, "clear", .Bin, dim(), raised(), .Ask(l.device.clone())) }
+        }
+    }
+}
+
+/// A colour's swatch, from `#rgb` or `#rrggbb`.
+priv fn swatch(text: str) -> Option<ui.Color> {
+    let raw = std.bytes.of_str(text.trim())
+    if raw.len() != 4 && raw.len() != 7 && raw.len() != 9 { return .None }
+    let n: u32 = 0
+    let short = raw.len() == 4
+    for i in 1..std.num.min<u64>(raw.len(), 7) {
+        let c = raw[i]
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        n = n * 16 + d.to_u32()
+        if short { n = n * 16 + d.to_u32() }
+    }
+    .Some(ui.Color.from_rgb(n, 1.0))
+}
+
+priv fn body(s: State, mut v: ui.View<Msg>, c: Clip) {
+    if !s.shows(c) {
+        v.text("mask", "••••••••••••", ink(mut v, 14.0, MEDIUM, dim()))
+        return
+    }
+    if c.kind == "color" {
+        if swatch(c.preview) is .Some(paint) {
+            v.row("colour", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.rect("swatch", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(paint) }) })
+                v.text("text", c.preview, ink(mut v, 13.5, MONO, paper()))
+            }
+            return
+        }
+    }
+    if c.kind == "link" {
+        if link_parts(c.preview) is .Some((site, rest)) {
+            v.col("link", ui.Box { gap: 1.0 }) { mut v =>
+                v.text_box("site", site, .Fill, .Fixed(19.0), ink(mut v, 14.0, MEDIUM, paper()))
+                if rest.len() > 0 { v.text_box("rest", rest, .Fill, .Fixed(18.0), ink(mut v, 13.0, TEXT, dim())) }
+            }
+            return
+        }
+    }
+    let code = c.kind == "code"
+    v.col("text", ui.Box { max_h: 126.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.text_box("t", c.preview, .Fill, .Hug, ink(mut v, if code { 12.5 } else { 14.0 }, if code { MONO } else { TEXT }, paper()))
+    }
+}
+
+priv fn entry(s: State, mut v: ui.View<Msg>, c: Clip, hue: ui.Color) {
+    let fill = if c.current { mix(card(), hue, 0.2) } else { card() }
+    let over = mix(fill, paper(), 0.05)
+    let st = v.style(ui.Style {
+        radius: 14.0, corners: .Squircle, pad: ui.Insets { left: 14.0, top: 12.0, right: 8.0, bottom: 6.0 }
+        bg: .Some(fill), hover_bg: .Some(over), pressed_bg: .Some(mix(fill, paper(), 0.1)), fade_enter: true
+    })
+    let id = c.id
+    v.col("c-$id", ui.Box { gap: 4.0, style: st }) { mut v =>
+        v.on_click(.Copy(id))
+        // The buttons below only show under the pointer, so these are for the keyboard.
+        v.on_key(ui.KeyIn.Delete, ui.Mods {}, .Delete(id))
+        v.on_key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, if c.pinned { .Unpin(id) } else { .Pin(id) })
+        v.on_key(ui.KeyIn.Char { ch: 'o' }, ui.Mods {}, if c.secret { .Reveal(id) } else { .Open(id) })
+        v.row("body", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v => body(s, mut v, c) }
+        v.row("foot", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+            if c.current {
+                v.text("now", "On your clipboard", ink(mut v, 12.5, SEMI, hue))
+            } else {
+                v.text("ago", c.ago, ink(mut v, 12.5, TEXT, dim()))
+            }
+            v.space()
+            let quiet = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), pressed_opacity: .Some(1.0), inherit_hover: true })
+            let lift = mix(fill, paper(), 0.13)
+            v.row("tools", ui.Box { w: .Hug, style: quiet }) { mut v =>
+                if (c.more || c.kind == "link") && !c.secret { icon(mut v, "open", .Open, soft(), lift, .Open(id)) }
+                icon(mut v, "bin", .Bin, soft(), lift, .Delete(id))
+                if !c.pinned { icon(mut v, "pin", .Pin, soft(), lift, .Pin(id)) }
+            }
+            if c.secret { icon(mut v, "eye", .Eye, if s.shows(c) { paper() } else { dim() }, lift, .Reveal(id)) }
+            if c.pinned { icon(mut v, "unpin", .Pin, hue, lift, .Unpin(id)) }
+        }
+    }
+}
+
+priv fn lane(s: State, mut v: ui.View<Msg>, l: Lane, w: ui.Sizing) {
+    let hue = tint(l.device)
+    v.col("lane-${l.device}", ui.Box { w, h: .Fill, gap: 6.0 }) { mut v =>
+        head(s, mut v, l)
+        if l.clips.is_empty() {
+            let hollow = v.style(ui.Style { radius: 14.0, corners: .Squircle, border_w: 1.0, border: .Some(raised()), pad: ui.Insets.xy(16.0, 16.0) })
+            v.col("empty", ui.Box { style: hollow }) { mut v =>
+                v.text_box("why", empty_text(l.device, s.query.len() > 0), .Fill, .Hug, ink(mut v, 13.5, TEXT, dim()))
+            }
+            return
+        }
+        v.scroll("clips", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            for c in l.clips { entry(s, mut v, c, hue) }
+            if l.total > l.clips.len() {
+                v.row("older", ui.Box { h: .Fixed(44.0), align: .Center, justify: .Center }) { mut v =>
+                    press(mut v, "more", "Show older", raised(), soft(), 30.0, .More)
+                }
+            }
+            v.spacer("end", .Fill, .Fixed(16.0))
+        }
+    }
+}
+
+/// With room for one lane, a row to choose it.
+priv fn tabs(s: State, mut v: ui.View<Msg>, ids: Vec<u64>, at: u64) {
+    v.row("tabs", ui.Box { h: .Fixed(40.0), gap: 6.0 }) { mut v =>
+        for n in 0..ids.len() {
+            let l = s.book.lanes[ids[n]].device.clone()
+            let mine = n == at
+            let hue = tint(l)
+            let fill = if mine { mix(card(), hue, 0.2) } else { card() }
+            let st = v.style(ui.Style { radius: 12.0, bg: .Some(fill), hover_bg: .Some(mix(fill, paper(), 0.06)), pressed_bg: .Some(raised()) })
+            v.row_ix(n, ui.Box { h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
+                v.on_click(.Show(n))
+                v.text("name", lane_name(l), ink(mut v, 13.5, if mine { SEMI } else { MEDIUM }, if mine { hue } else { dim() }))
+            }
+        }
+    }
+}
+
+/// A whole clip, over the rest.
+priv fn sheet(s: State, mut v: ui.View<Msg>, c: Clip, up: f32) {
+    let vp = v.vp()
+    let w = std.num.min<f32>(vp.w - 40.0, 720.0)
+    let h = std.num.min<f32>(vp.h - 60.0, 620.0)
+    let layer = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.6 * up)) })
+    let st = v.style(ui.Style { radius: 22.0, corners: .Squircle, bg: .Some(card()), clip_children: true, pad: ui.Insets.all(20.0), opacity: up })
+    v.stack("sheet", ui.Box { h: .Fill, style: layer }) { mut v =>
+        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.Back)
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(w), h: .Hug, gap: 14.0, style: st }) { mut v =>
+                // A click between things isn't one on what's behind.
+                v.on_click(.Nothing)
+                v.row("head", ui.Box { h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.canvas("device", ui.Size { w: 26.0, h: 26.0 }) { mut g, _ => device(mut g, c.device, tint(c.device)) }
+                    v.text("name", lane_name(c.device), ink(mut v, 16.0, SEMI, paper()))
+                    v.text("size", size_text(c), ink(mut v, 13.0, TEXT, dim()))
+                    v.space()
+                    icon(mut v, "close", .Cross, soft(), raised(), .Back)
+                }
+                v.scroll("all", ui.Box { h: .Hug, max_h: h - 136.0 }) { mut v =>
+                    let code = c.kind == "code"
+                    v.text_box("text", s.full, .Fill, .Hug, ink(mut v, if code { 13.0 } else { 14.5 }, if code { MONO } else { TEXT }, paper()))
+                }
+                v.row("foot", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+                    v.space()
+                    press(mut v, "delete", "Delete", raised(), soft(), 40.0, .Delete(c.id))
+                    press(mut v, "copy", "Copy", paper(), ground(), 40.0, .Copy(c.id))
+                }
+            }
+        }
+    }
+}
+
+priv fn toast(s: State, mut v: ui.View<Msg>, up: f32) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, opacity: up })
+    let st = v.style(ui.Style {
+        corners: .Capsule, bg: .Some(paper()), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45
+        pad: ui.Insets { left: 18.0, top: 0.0, right: if s.undo { 6.0 } else { 18.0 }, bottom: 0.0 }
+    })
+    v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 + 10.0 * up }, style: layer }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, h: .Fixed(42.0), align: .Center, gap: 12.0, style: st }) { mut v =>
+            v.text("text", s.toast, ink(mut v, 13.5, SEMI, ground()))
+            if s.undo { press(mut v, "undo", "Undo", ground(), paper(), 30.0, .Undo) }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let narrow = vp.w < NARROW
+    let up = v.spring("sheet-up", if s.open.is_some() { 1.0 } else { 0.0 }, ui.motion.GLIDE)
+    let pop = v.spring("toast-up", if s.toast.len() > 0 { 1.0 } else { 0.0 }, ui.motion.GLIDE)
+    let side: f32 = if narrow { 16.0 } else { 24.0 }
+    let root = v.style(ui.Style { bg: .Some(ground()) })
+    let page = v.style(ui.Style { pad: ui.Insets { left: side, top: 20.0, right: side, bottom: 0.0 } })
+    let ids = s.lanes()
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .Seek)
+        v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
+        v.col("page", ui.Box { h: .Fill, gap: 14.0, style: page }) { mut v =>
+            bar(s, mut v, narrow)
+            if s.broken || !s.book.recording {
+                let warn = v.style(ui.Style { radius: 12.0, bg: .Some(mix(card(), red(), 0.16)), pad: ui.Insets.xy(14.0, 11.0) })
+                v.col("warn", ui.Box { style: warn }) { mut v =>
+                    v.text_box("text", "New copies aren’t being saved. To restart the recorder, run: systemctl --user restart satchel", .Fill, .Hug, ink(mut v, 13.5, MEDIUM, paper()))
+                }
+            }
+            if narrow {
+                let at = std.num.min<u64>(s.shown, std.num.max<u64>(ids.len(), 1) - 1)
+                tabs(s, mut v, ids, at)
+                if at < ids.len() { lane(s, mut v, s.book.lanes[ids[at]], .Fill) }
+            } else {
+                let n = std.num.max<u64>(ids.len(), 1).to_f32()
+                let w = (vp.w - 2.0 * side - 20.0 * (n - 1.0)) / n
+                v.row("lanes", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+                    for i in ids { lane(s, mut v, s.book.lanes[i], .Fixed(w)) }
+                }
+            }
+        }
+        if s.open is .Some(id) {
+            if s.find(id) is .Some(c) { sheet(s, mut v, c, up) }
+        }
+        if s.toast.len() > 0 { toast(s, mut v, pop) }
+    }
+}

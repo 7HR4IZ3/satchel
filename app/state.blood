@@ -1,0 +1,212 @@
+/// What the window knows, and how clicks change it. The history itself is kept by the
+/// `satchel` command, which the window asks for a fresh copy whenever it changes.
+namespace satchel
+
+@derive(std.Json)
+pub struct Clip {
+    id: u64
+    device: str = ""
+    kind: str = "text"
+    secret: bool = false
+    pinned: bool = false
+    /// It's what a paste gives now.
+    current: bool = false
+    ago: str = ""
+    preview: str = ""
+    /// There's more than the preview.
+    more: bool = false
+    chars: u64 = 0
+    lines: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Lane { device: str, total: u64 = 0, clips: Vec<Clip> = [] }
+
+@derive(std.Json)
+pub struct Book { rev: u64 = 0, paused: bool = false, recording: bool = true, lanes: Vec<Lane> = [] }
+
+/// Clips are named by id, since lanes change between a draw and a click.
+@derive(Eq)
+pub enum Msg {
+    Nothing
+    Poll
+    Focus(bool)
+    Find(str)
+    Seek
+    Copy(u64)
+    Pin(u64)
+    Unpin(u64)
+    Delete(u64)
+    /// Shows or hides a masked clip.
+    Reveal(u64)
+    /// Opens the whole clip.
+    Open(u64)
+    /// Closes what's open, then clears the search, then closes the window.
+    Back
+    /// Asks before clearing the lane, or stops asking.
+    Ask(str)
+    ClearLane(str)
+    Undo
+    Pause(bool)
+    More
+    /// The lane shown when there's room for only one.
+    Show(u64)
+    ToastGone(u64)
+}
+
+pub struct State {
+    book: Book = Book {}
+    query: str = ""
+    limit: u64 = 60
+    shown: u64 = 0
+    revealed: Vec<u64> = []
+    /// The clip opened in full, and its text.
+    open: Option<u64> = .None
+    full: str = ""
+    /// The lane someone wants to clear.
+    asking: str = ""
+    toast: str = ""
+    undo: bool = false
+    toasts: u64 = 0
+    focused: bool = true
+    sought: bool = false
+    dressed: bool = false
+    /// The recorder's command didn't work.
+    broken: bool = false
+    /// Commands to run after this turn, and whether to read the history again.
+    out: Vec<Vec<str>> = []
+    stale: bool = true
+    look: bool = false
+}
+
+pub const UNDO_MS: i64 = 8000
+
+pub fn lane_name(device: str) -> str {
+    let d: view str = device
+    if d == "iphone" { return "iPhone" }
+    if d == "mac" { return "MacBook" }
+    if d == "laptop" { return "This laptop" }
+    "Other"
+}
+
+/// The lanes on screen: three always, and one for other devices once it holds something.
+pub fn State.lanes(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.book.lanes.len() {
+        if s.book.lanes[i].device != "other" || s.book.lanes[i].total > 0 { out.push(i) }
+    }
+    out
+}
+
+pub fn State.find(s: State, id: u64) -> Option<Clip> {
+    for l in s.book.lanes { for c in l.clips { if c.id == id { return .Some(c.clone()) } } }
+    .None
+}
+
+pub fn State.shows(s: State, c: Clip) -> bool { !c.secret || s.revealed.contains(c.id) }
+
+priv fn say(mut s: State, text: str, undo: bool, mut cmds: ui.Cmds<Msg>) {
+    s.toast = text.clone()
+    s.undo = undo
+    s.toasts += 1
+    cmds.after(std.time.millis(if undo { UNDO_MS } else { 1800 }), .ToastGone(s.toasts))
+}
+
+/// Takes back a "Copied" that turned out not to be.
+pub fn State.fail(mut s: State) {
+    s.toast = "That didn’t work. Try again."
+    s.undo = false
+}
+
+priv fn order(mut s: State, name: str, id: u64) {
+    s.out.push([name.clone(), "$id"])
+    s.stale = true
+}
+
+/// The search field, for moving the caret there.
+pub fn field_id() -> ui.Id { ui.key("root").child("page").child("bar").child("search").child("find") }
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Nothing => {}
+        .Poll => {
+            s.look = true
+            if !s.sought {
+                s.sought = true
+                cmds.focus(field_id())
+            }
+        }
+        .Focus(f) => { s.focused = f; if f { s.stale = true } }
+        .Find(q) => { s.query = q; s.limit = 60; s.stale = true }
+        .Seek => cmds.focus(field_id())
+        .Copy(id) => {
+            order(mut s, "copy", id)
+            say(mut s, "Copied", false, mut cmds)
+        }
+        .Pin(id) => order(mut s, "pin", id)
+        .Unpin(id) => order(mut s, "unpin", id)
+        .Delete(id) => {
+            if s.open == .Some(id) { s.open = .None; s.full = "" }
+            order(mut s, "delete", id)
+            say(mut s, "Deleted", true, mut cmds)
+        }
+        .Reveal(id) => {
+            if s.revealed.contains(id) { s.revealed.retain { x => x != id } } else { s.revealed.push(id) }
+        }
+        .Open(id) => s.open = .Some(id)
+        .Back => {
+            if s.open.is_some() { s.open = .None; s.full = "" }
+            else if s.asking.len() > 0 { s.asking = "" }
+            else if s.query.len() > 0 { s.query = ""; s.stale = true }
+            else { cmds.quit() }
+        }
+        .Ask(lane) => s.asking = lane
+        .ClearLane(lane) => {
+            s.asking = ""
+            s.out.push(["clear", lane.clone()])
+            s.stale = true
+            say(mut s, "Cleared ${lane_name(lane)}. Pinned clips are kept.", true, mut cmds)
+        }
+        .Undo => {
+            s.toast = ""
+            s.undo = false
+            s.out.push(["undo"])
+            s.stale = true
+        }
+        .Pause(p) => {
+            s.book.paused = p
+            s.out.push([if p { "pause" } else { "resume" }])
+            s.stale = true
+        }
+        .More => { s.limit += 100; s.stale = true }
+        .Show(i) => s.shown = i
+        .ToastGone(n) => if n == s.toasts { s.toast = ""; s.undo = false }
+    }
+}
+
+/// A link as its site and what follows, so a long one is cut at the end and not mid-word.
+pub fn link_parts(text: str) -> Option<(str, str)> {
+    let url = text.trim()
+    if url.contains("\n") { return .None }
+    let bare = url.strip_prefix("https://") ?? url.strip_prefix("http://") ?? ""
+    if bare.len == 0 { return .None }
+    let cut = bare.find("/") ?? bare.len
+    let rest = bare[cut..bare.len]
+    .Some((bare[0..cut].clone(), if rest == "/" { "" } else { rest.clone() }))
+}
+
+/// `3 lines, 210 characters` for the foot of a long clip.
+pub fn size_text(c: Clip) -> str {
+    let chars = if c.chars == 1 { "1 character" } else { "${c.chars} characters" }
+    if c.lines > 1 { "${c.lines} lines, $chars" } else { chars }
+}
+
+/// What a lane says when it has nothing.
+pub fn empty_text(device: str, searching: bool) -> str {
+    if searching { return "No match here" }
+    let d: view str = device
+    if d == "iphone" { return "Copies from your iPhone appear here while it’s connected to this laptop." }
+    if d == "mac" { return "Copies from your MacBook appear here while both computers are online." }
+    if d == "laptop" { return "Copy something and it appears here." }
+    ""
+}

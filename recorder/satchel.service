@@ -1,0 +1,16 @@
+[Unit]
+Description=Satchel clipboard history
+After=uclip.service
+
+[Service]
+ExecStart=%h/.local/bin/satchel record
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.local/share/satchel
+MemoryMax=300M
+
+[Install]
+WantedBy=default.target

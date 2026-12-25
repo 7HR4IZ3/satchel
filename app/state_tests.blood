@@ -1,0 +1,159 @@
+namespace satchel
+
+priv fn sample() -> State {
+    State {
+        stale: false
+        book: Book { lanes: [
+            Lane { device: "iphone", total: 2, clips: [
+                Clip { id: 7, device: "iphone", preview: "Oat milk", ago: "2 min ago" }
+                Clip { id: 5, device: "iphone", secret: true, ago: "4 min ago" }
+            ] }
+            Lane { device: "mac", total: 1, clips: [Clip { id: 6, device: "mac", kind: "link", preview: "https://example.com/a", pinned: true }] }
+            Lane { device: "laptop" }
+            Lane { device: "other" }
+        ] }
+    }
+}
+
+priv fn tell(mut s: State, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, move msg, mut cmds)
+}
+
+/// Presses what's at `id` in a window of this width, as a keyboard or screen reader would.
+priv fn press_id(mut s: State, width: f32, id: ui.Id) {
+    let w = ui.Scene.open<Msg>(512, width, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id }, draw, { mut s, move m, move c => { on(mut s, move m, mut c); move c } })
+}
+
+/// Clicks a point with the mouse.
+priv fn click_at(mut s: State, x: f32, y: f32) {
+    let w = ui.Scene.open<Msg>(512, 1040.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let steps: Vec<ui.Input> = [.Move { x, y }, .Down { x, y }, .Up { x, y }]
+    // A frame after each, as in a real window: the buttons are there once the pointer is.
+    for i in steps {
+        w.input_with(mut s, i, draw, { mut s, move m, move c => { on(mut s, move m, mut c); move c } })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+priv fn page() -> ui.Id { ui.key("root").child("page") }
+
+priv fn card_id(lane: str, id: u64) -> ui.Id { page().child("lanes").child("lane-$lane").child("clips").child("c-$id") }
+
+test "clicking a card copies that clip" {
+    let s = sample()
+    press_id(mut s, 1040.0, card_id("iphone", 7))
+    assert s.out == [["copy", "7"]] && s.stale && s.toast == "Copied"
+}
+
+test "with the mouse, the card copies and its buttons don't" {
+    // The first card in the left lane starts at (24, 124).
+    let s = sample()
+    click_at(mut s, 60.0, 140.0)
+    assert s.out == [["copy", "7"]]
+    // Along the foot, each point does one thing, and every button is somewhere.
+    let seen: Vec<str> = []
+    for n in 0..80u64 {
+        let t = sample()
+        click_at(mut t, 26.0 + n.to_f32() * 4.0, 172.0)
+        assert t.out.len() <= 1
+        if t.out.len() == 1 && !seen.contains(t.out[0][0]) { seen.push(t.out[0][0].clone()) }
+    }
+    assert seen == ["copy", "delete", "pin"]
+}
+
+test "a button on a card does only its own work" {
+    let s = sample()
+    press_id(mut s, 1040.0, card_id("iphone", 5).child("foot").child("eye"))
+    assert s.out.is_empty() && s.revealed == [5]
+    s = sample()
+    press_id(mut s, 1040.0, card_id("mac", 6).child("foot").child("unpin"))
+    assert s.out == [["unpin", "6"]]
+}
+
+test "the keyboard can do what the hover buttons do" {
+    for (key, does) in [(ui.KeyIn.Enter, "copy"), (ui.KeyIn.Delete, "delete"), (ui.KeyIn.Char { ch: 'p' }, "pin")] {
+        let s = sample()
+        let w = ui.Scene.open<Msg>(512, 1040.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Focus { id: card_id("iphone", 7) }, draw, { mut s, move m, move c => { on(mut s, move m, mut c); move c } })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Key { key }, draw, { mut s, move m, move c => { on(mut s, move m, mut c); move c } })
+        assert s.out == [[does.clone(), "7"]]
+    }
+}
+
+test "clearing a lane asks first" {
+    let s = sample()
+    let head = page().child("lanes").child("lane-iphone").child("head")
+    press_id(mut s, 1040.0, head.child("clear"))
+    assert s.asking == "iphone" && s.out.is_empty()
+    press_id(mut s, 1040.0, head.child("no"))
+    assert s.asking == "" && s.out.is_empty()
+    press_id(mut s, 1040.0, head.child("clear"))
+    press_id(mut s, 1040.0, head.child("yes"))
+    assert s.out == [["clear", "iphone"]] && s.undo
+}
+
+test "the field is where the caret is sent" {
+    let s = sample()
+    let w = ui.Scene.open<Msg>(512, 1040.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.control(field_id()).is_some()
+}
+
+test "a narrow window shows one lane, chosen by its tab" {
+    let s = sample()
+    press_id(mut s, 460.0, page().child("lane-iphone").child("clips").child("c-7"))
+    assert s.out == [["copy", "7"]]
+    tell(mut s, .Show(1))
+    press_id(mut s, 460.0, page().child("lane-mac").child("clips").child("c-6"))
+    assert s.out.len() == 2 && s.out[1] == ["copy", "6"]
+}
+
+test "Escape closes one thing at a time" {
+    let s = sample()
+    s.query = "milk"
+    s.asking = "mac"
+    s.open = .Some(7)
+    s.full = "Oat milk"
+    tell(mut s, .Back)
+    assert s.open.is_none() && s.full == "" && s.asking == "mac"
+    tell(mut s, .Back)
+    assert s.asking == "" && s.query == "milk"
+    tell(mut s, .Back)
+    assert s.query == "" && s.stale
+}
+
+test "deleting the open clip closes it, and an old toast can't hide a new one" {
+    let s = sample()
+    s.open = .Some(7)
+    tell(mut s, .Delete(7))
+    assert s.open.is_none() && s.undo
+    tell(mut s, .Copy(6))
+    tell(mut s, .ToastGone(1))
+    assert s.toast == "Copied"
+    tell(mut s, .ToastGone(2))
+    assert s.toast == ""
+}
+
+test "the lane for other devices shows once it holds something" {
+    let s = sample()
+    assert s.lanes() == [0, 1, 2]
+    s.book.lanes[3].total = 1
+    assert s.lanes() == [0, 1, 2, 3]
+}
+
+test "a link is its site and the rest" {
+    assert link_parts("https://example.com/a?b=1") == .Some(("example.com", "/a?b=1"))
+    assert link_parts("http://example.com/") == .Some(("example.com", ""))
+    assert link_parts("https://example.com") == .Some(("example.com", ""))
+    assert link_parts("ftp://example.com").is_none() && link_parts("https://a.b\nx").is_none()
+}

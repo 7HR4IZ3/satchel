@@ -1,0 +1,133 @@
+/// Satchel: every device's clipboard history, side by side. The window is here; the
+/// `satchel` command keeps the history and does the copying.
+namespace satchel
+
+@derive(Copy, Eq)
+priv enum Win { Main }
+
+priv fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    shell_at(mut sh, 1040.0, 720.0, if s.focused { 300 } else { 1000 })
+}
+
+priv fn shell_at(mut sh: ui.app.Shell<Win, Msg>, w: f32, h: f32, poll: i64) {
+    sh.window_with(.Main, "Satchel", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(w, h), min: .Some(ui.app.Size.new(380.0, 420.0)) }
+        capacity: 4096
+    })
+    sh.on_change { w => .Focus(w.focused) }
+    sh.every("poll", std.time.millis(poll), .Poll)
+}
+
+/// Where the program and its fonts are.
+priv fn base() -> str needs { std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? ""
+    std.path.parent(me) ?? "."
+}
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+priv fn cli() -> str needs { std.sys.Env } { std.sys.Env.var("SATCHEL_CLI") ?? "${home()}/.local/bin/satchel" }
+
+/// The number the recorder raises with every change.
+priv fn rev_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SATCHEL_DATA") is .Some(dir) { return "$dir/rev" }
+    let share = std.sys.Env.var("XDG_DATA_HOME") ?? "${home()}/.local/share"
+    "$share/satchel/rev"
+}
+
+priv fn dress(mut r: ui.app.Runner<Win, Msg>, mut s: State, dir: str) needs { ui.WindowHost } {
+    r.font(TEXT, "$dir/fonts/Inter-Regular.ttf")
+    r.font(MEDIUM, "$dir/fonts/Inter-Medium.ttf")
+    r.font(SEMI, "$dir/fonts/Inter-SemiBold.ttf")
+    r.font(DISPLAY, "$dir/fonts/InterDisplay-SemiBold.ttf")
+    r.font(MONO, "Adwaita Mono")
+    s.dressed = true
+    r.invalidate_all()
+}
+
+/// Runs the `satchel` command and returns what it printed, or none if it failed.
+priv fn ask(args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(cli())
+    for a in args { cmd.args.push(a.clone()) }
+    let ran = (try std.sys.Process.run(cmd)).ok()?
+    .Some(ran.stdout)
+}
+
+/// Carries out what the last turn asked for. True if there's something new to draw.
+priv fn catch_up(mut s: State, mut seen: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let changed = false
+    let work = std.mem.take(mut s.out)
+    for w in work { if ask(w) is .None { s.fail(); changed = true } }
+    if s.look {
+        s.look = false
+        let now = std.sys.Fs.read_text(rev_path()) ?? ""
+        if now != seen { seen = now; s.stale = true }
+    }
+    if s.stale {
+        s.stale = false
+        let got: Option<Book> = match ask(["list", "--limit", "${s.limit}", "--query=${s.query}"]) {
+            .Some(text) => (try std.json.decode<Book>(text)).ok()
+            .None => .None
+        }
+        s.broken = got.is_none()
+        if move got is .Some(b) { s.book = move b }
+        changed = true
+    }
+    if s.open is .Some(id) {
+        if s.full.len() == 0 {
+            s.full = ask(["show", "$id"]) ?? "This clip is gone."
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn window() -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let dir = base()
+    let s = State {}
+    let seen: str = ""
+    let _ = catch_up(mut s, mut seen)
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    while r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, on) {
+        if !s.dressed { dress(mut r, mut s, dir) }
+        if catch_up(mut s, mut seen) { r.invalidate_all() }
+    }
+    if r.has_open_error(.Main) { 2 } else { 0 }
+}
+
+/// `--shot FILE.png W H [open ID | find TEXT | tab N | ask LANE | toast]` draws the window
+/// without opening it, to look at the design.
+priv fn shot(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let w = (std.num.parse_u64(args[2]) ?? 1040).to_f32()
+    let h = (std.num.parse_u64(args[3]) ?? 720).to_f32()
+    let s = State {}
+    if args.len() > 5 {
+        let what = args[4].clone()
+        if what == "open" { s.open = .Some(std.num.parse_u64(args[5]) ?? 0) }
+        if what == "find" { s.query = args[5].clone() }
+        if what == "tab" { s.shown = std.num.parse_u64(args[5]) ?? 0 }
+        if what == "ask" { s.asking = args[5].clone() }
+        if what == "toast" { s.toast = args[5].clone(); s.undo = true }
+    }
+    let seen: str = ""
+    let r = ui.app.Runner.open_headless<Win, Msg>()
+    defer r.close()
+    let i: u64 = 0
+    while i < 60 && r.next(mut s, { _, mut sh => shell_at(mut sh, w, h, 25) }, { _, s, mut v => draw(s, mut v) }, on) {
+        if !s.dressed { dress(mut r, mut s, base()) }
+        if catch_up(mut s, mut seen) { r.invalidate_all() }
+        i += 1
+    }
+    let ok = false
+    let _ = r.with_window(.Main) { mut w => ok = w.screenshot(args[1]) }
+    if ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let args = std.os.args()
+        if args.len() >= 4 && args[0] == "--shot" { return shot(args) }
+        window()
+    }
+}
